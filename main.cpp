@@ -17,6 +17,8 @@
 #pragma comment(lib, "shlwapi.lib")
 
 #define WM_APP_ACTIVATE (WM_APP + 1)
+#define WM_APP_CHECK_TITLE (WM_APP + 2)
+
 using Microsoft::WRL::ComPtr;
 
 HINSTANCE g_hInstance = NULL;
@@ -48,7 +50,8 @@ public:
         m_loopsDone = 0;
         m_frameDelays.clear();
 
-        HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        // Added FILE_SHARE_DELETE for broader compatibility if WPV is holding locks
+        HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hFile == INVALID_HANDLE_VALUE) return false;
         
         DWORD size = GetFileSize(hFile, NULL);
@@ -138,16 +141,30 @@ typedef HANDLE(WINAPI* PFN_CREATEFILEW)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIB
 PFN_CREATEFILEW pOriginalCreateFileW = nullptr;
 
 HANDLE WINAPI Hooked_CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode, LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition, DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
-    if (lpFileName && (dwDesiredAccess & GENERIC_READ)) {
+    if (lpFileName) {
         std::wstring path(lpFileName);
+        
+        // Resolve 8.3 short paths if Windows passes them, ensuring substrings match
+        WCHAR longPath[MAX_PATH];
+        if (GetLongPathNameW(lpFileName, longPath, MAX_PATH)) {
+            path = longPath;
+        }
+
         if (path.length() >= 4) {
             std::wstring ext = path.substr(path.length() - 4);
             std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+            
             if (ext == L".gif") {
-                std::lock_guard<std::mutex> lock(g_GifMutex);
-                if (g_RecentGifs.empty() || g_RecentGifs.front() != path) {
-                    g_RecentGifs.push_front(path);
-                    if (g_RecentGifs.size() > 20) g_RecentGifs.pop_back();
+                {
+                    std::lock_guard<std::mutex> lock(g_GifMutex);
+                    if (g_RecentGifs.empty() || g_RecentGifs.front() != path) {
+                        g_RecentGifs.push_front(path);
+                        if (g_RecentGifs.size() > 20) g_RecentGifs.pop_back();
+                    }
+                }
+                // Notify the main thread to immediately check if the title just changed
+                if (g_hwndMain) {
+                    PostMessageW(g_hwndMain, WM_APP_CHECK_TITLE, 0, 0);
                 }
             }
         }
@@ -157,12 +174,16 @@ HANDLE WINAPI Hooked_CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWOR
 
 struct EnumData { HWND hBest; int maxArea; };
 BOOL CALLBACK EnumChildProc(HWND hwnd, LPARAM lParam) {
+    // CRITICAL: Prevent the overlay itself from being selected as the "Canvas"!
+    if (hwnd == g_hwndOverlay) return TRUE; 
+
     EnumData* data = (EnumData*)lParam;
     RECT rc; GetClientRect(hwnd, &rc);
     int area = (rc.right - rc.left) * (rc.bottom - rc.top);
     if (area > data->maxArea) { data->maxArea = area; data->hBest = hwnd; }
     return TRUE;
 }
+
 HWND FindCanvasChild(HWND parent) {
     EnumData data = { NULL, 0 };
     EnumChildWindows(parent, EnumChildProc, (LPARAM)&data);
@@ -174,38 +195,72 @@ void CheckWindowTitle(LPCWSTR title) {
     std::wstring t(title);
     std::wstring suffix = L" - Windows Photo Viewer";
     
+    static std::wstring currentlyPlayingPath = L""; 
+    
     if (t.length() > suffix.length() && t.substr(t.length() - suffix.length()) == suffix) {
         std::wstring windowName = t.substr(0, t.length() - suffix.length());
+        
+        // Make the window name lower-case for a safe, case-insensitive search
+        std::wstring windowNameLower = windowName;
+        std::transform(windowNameLower.begin(), windowNameLower.end(), windowNameLower.begin(), ::towlower);
         
         std::wstring fullPath;
         {
             std::lock_guard<std::mutex> lock(g_GifMutex);
             for (const auto& p : g_RecentGifs) {
-                if (p.find(windowName) != std::wstring::npos) { // Robust substring match
+                std::wstring pLower = p;
+                std::transform(pLower.begin(), pLower.end(), pLower.begin(), ::towlower);
+                if (pLower.find(windowNameLower) != std::wstring::npos) { 
                     fullPath = p; 
                     break;
                 }
             }
         }
         
-        if (!fullPath.empty() && g_GifPlayer.Load(fullPath)) {
-            HWND hCanvas = FindCanvasChild(g_hwndMain);
-            if (hCanvas) {
-                RECT rc; GetWindowRect(hCanvas, &rc);
-                MapWindowPoints(HWND_DESKTOP, g_hwndMain, (LPPOINT)&rc, 2);
-                SetWindowPos(g_hwndOverlay, HWND_TOP, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
+        if (!fullPath.empty()) {
+            if (currentlyPlayingPath != fullPath) {
+                // New GIF detected
+                if (g_GifPlayer.Load(fullPath)) {
+                    currentlyPlayingPath = fullPath;
+                    HWND hCanvas = FindCanvasChild(g_hwndMain);
+                    if (hCanvas) {
+                        RECT rc; GetWindowRect(hCanvas, &rc);
+                        MapWindowPoints(HWND_DESKTOP, g_hwndMain, (LPPOINT)&rc, 2);
+                        SetWindowPos(g_hwndOverlay, HWND_TOP, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
+                    }
+                    ShowWindow(g_hwndOverlay, SW_SHOW);
+                    SetTimer(g_hwndOverlay, 1, g_GifPlayer.GetNextDelay(), NULL);
+                    return;
+                }
+            } else {
+                // GIF already playing. Force it into correct layout in case canvas changed
+                HWND hCanvas = FindCanvasChild(g_hwndMain);
+                if (hCanvas) {
+                    RECT rc; GetWindowRect(hCanvas, &rc);
+                    MapWindowPoints(HWND_DESKTOP, g_hwndMain, (LPPOINT)&rc, 2);
+                    SetWindowPos(g_hwndOverlay, HWND_TOP, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
+                }
+                ShowWindow(g_hwndOverlay, SW_SHOW);
+                return;
             }
-            ShowWindow(g_hwndOverlay, SW_SHOW);
-            SetTimer(g_hwndOverlay, 1, g_GifPlayer.GetNextDelay(), NULL);
-            return;
         }
     }
+    
+    // Not a valid GIF, revert to WPV native rendering
+    currentlyPlayingPath = L""; 
     KillTimer(g_hwndOverlay, 1);
     ShowWindow(g_hwndOverlay, SW_HIDE);
 }
 
 LRESULT CALLBACK MainWndSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
     switch (uMsg) {
+        case WM_APP_CHECK_TITLE: {
+            WCHAR title[1024];
+            if (GetWindowTextW(hWnd, title, 1024)) {
+                CheckWindowTitle(title);
+            }
+            return 0;
+        }
         case WM_SIZE: {
             LRESULT res = DefSubclassProc(hWnd, uMsg, wParam, lParam);
             if (g_hwndOverlay) {
@@ -213,7 +268,7 @@ LRESULT CALLBACK MainWndSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM
                 if (hCanvas) {
                     RECT rc; GetWindowRect(hCanvas, &rc);
                     MapWindowPoints(HWND_DESKTOP, hWnd, (LPPOINT)&rc, 2);
-                    SetWindowPos(g_hwndOverlay, NULL, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE | SWP_NOZORDER);
+                    SetWindowPos(g_hwndOverlay, HWND_TOP, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
                 }
             }
             return res;
@@ -252,6 +307,9 @@ LRESULT CALLBACK OverlayWndProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lPar
         }
         case WM_TIMER:
             if (wParam == 1) {
+                // Ensure our window wasn't buried behind a newly created native canvas window
+                SetWindowPos(hWnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                
                 g_GifPlayer.Advance();
                 InvalidateRect(hWnd, NULL, FALSE);
                 if (g_GifPlayer.ShouldPlay()) SetTimer(hWnd, 1, g_GifPlayer.GetNextDelay(), NULL);
@@ -282,7 +340,6 @@ void InitializeOverlay(HWND hwndParent) {
     if (GetWindowTextW(hwndParent, title, 1024)) CheckWindowTitle(title);
 }
 
-// Intercept window creation natively!
 LRESULT CALLBACK CallWndProcHook(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode >= 0) {
         CWPSTRUCT* cwp = (CWPSTRUCT*)lParam;
@@ -297,7 +354,6 @@ LRESULT CALLBACK CallWndProcHook(int nCode, WPARAM wParam, LPARAM lParam) {
     return CallNextHookEx(g_hCallWndHook, nCode, wParam, lParam);
 }
 
-// MAIN EXE ENTRY POINT
 int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmdLine, int nCmdShow) {
     g_hInstance = hInstance;
     
@@ -315,15 +371,13 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
     }
     if (argv) LocalFree(argv);
 
-    if (targetFile.empty()) return 0; // Exit if no file passed
+    if (targetFile.empty()) return 0; 
 
-    // 1. Hook the File loader natively
     if (MH_Initialize() == MH_OK) {
         MH_CreateHook(&CreateFileW, &Hooked_CreateFileW, reinterpret_cast<LPVOID*>(&pOriginalCreateFileW));
         MH_EnableHook(&CreateFileW);
     }
 
-    // 2. Load Windows Photo Viewer into OUR process
     HMODULE hWpv = LoadLibraryW(L"C:\\Program Files\\Windows Photo Viewer\\PhotoViewer.dll");
     if (!hWpv) return 1;
 
@@ -331,10 +385,8 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
     PIMAGEVIEW_FULLSCREENW pImageView = (PIMAGEVIEW_FULLSCREENW)GetProcAddress(hWpv, "ImageView_FullscreenW");
     
     if (pImageView) {
-        // 3. Catch the Window Creation dynamically
         g_hCallWndHook = SetWindowsHookExW(WH_CALLWNDPROC, CallWndProcHook, NULL, GetCurrentThreadId());
         
-        // 4. Launch WPV! (This function blocks until the user closes WPV)
         pImageView(NULL, hInstance, targetFile.c_str(), nCmdShow);
         
         if (g_hCallWndHook) UnhookWindowsHookEx(g_hCallWndHook);

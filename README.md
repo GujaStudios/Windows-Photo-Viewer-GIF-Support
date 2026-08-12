@@ -98,7 +98,15 @@ The application launches the classic Windows Photo Viewer while transparently ad
 - MinHook
 - CMake
 
+
 ---
+# WpvGif v1.1 (x64)
+
+## 🆕 What's New in v1.1
+* Fixed a bug where navigating to a GIF from a static image (JPG/PNG) would cause the GIF not to animate. Gifs now animate seamlessly regardless of what image type is opened first.
+
+---
+
 
 ## License
 

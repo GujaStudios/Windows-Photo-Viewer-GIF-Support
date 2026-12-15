@@ -193,12 +193,13 @@ HWND FindCanvasChild(HWND parent) {
 void CheckWindowTitle(LPCWSTR title) {
     if (!title) return;
     std::wstring t(title);
-    std::wstring suffix = L" - Windows Photo Viewer";
+    // The viewer name is localized and the file name can contain " - " too.
+    const auto separator = t.rfind(L" - ");
     
     static std::wstring currentlyPlayingPath = L""; 
     
-    if (t.length() > suffix.length() && t.substr(t.length() - suffix.length()) == suffix) {
-        std::wstring windowName = t.substr(0, t.length() - suffix.length());
+    if (separator != std::wstring::npos && separator > 0) {
+        std::wstring windowName = t.substr(0, separator);
         
         // Make the window name lower-case for a safe, case-insensitive search
         std::wstring windowNameLower = windowName;
@@ -366,8 +367,10 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPWSTR lpCmd
     
     if (argv && argc > 1) {
         targetFile = argv[1];
-        std::lock_guard<std::mutex> lock(g_GifMutex);
-        g_RecentGifs.push_front(targetFile);
+        if (_wcsicmp(PathFindExtensionW(targetFile.c_str()), L".gif") == 0) {
+            std::lock_guard<std::mutex> lock(g_GifMutex);
+            g_RecentGifs.push_front(targetFile);
+        }
     }
     if (argv) LocalFree(argv);
 
